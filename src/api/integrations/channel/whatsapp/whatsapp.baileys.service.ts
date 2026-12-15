@@ -1792,52 +1792,76 @@ export class BaileysStartupService extends ChannelStartupService {
 
     'group-participants.update': async (participantsUpdate: {
       id: string;
-      participants: string[];
+      author?: string;
+      authorPn?: string;
+      // Baileys 7 emits GroupParticipant objects ({ id, lid?, phoneNumber?, admin? });
+      // older versions emitted plain JID strings. Both are accepted.
+      participants: Array<string | { id: string; lid?: string; phoneNumber?: string }>;
       action: ParticipantAction;
     }) => {
       // ENHANCEMENT: Adds participantsData field while maintaining backward compatibility
-      // MAINTAINS: participants: string[] (original JID strings)
+      // MAINTAINS: participants exactly as Baileys emitted them
       // ADDS: participantsData: { jid: string, phoneNumber: string, name?: string, imgUrl?: string }[]
       // This enables LID to phoneNumber conversion without breaking existing webhook consumers
 
-      // Helper to normalize participantId as phone number
-      const normalizePhoneNumber = (id: string | null | undefined): string => {
-        // Remove @lid, @s.whatsapp.net suffixes and extract just the number part
-        return String(id || '').split('@')[0];
+      // Bare digits from "5511...", "5511...@s.whatsapp.net" or "5511...:0@s.whatsapp.net"
+      const toE164 = (raw: unknown): string | null => {
+        if (typeof raw !== 'string' || raw.length === 0) return null;
+        const phone = raw.split('@')[0]?.split(':')[0];
+        return phone && /^\d+$/.test(phone) ? phone : null;
+      };
+      // Same as before for the last-resort fallback: the id without the @suffix
+      const normalizePhoneNumber = (id: string | null | undefined): string => String(id || '').split('@')[0];
+
+      const participantsList = Array.isArray(participantsUpdate.participants) ? participantsUpdate.participants : [];
+      const participantJid = (p: string | { id: string }): string => (typeof p === 'string' ? p : String(p?.id || ''));
+      const participantPn = (p: string | { phoneNumber?: string }): string | null =>
+        typeof p === 'string' ? null : toE164(p?.phoneNumber);
+      const participantLid = (p: string | { id: string; lid?: string }): string | null => {
+        if (typeof p === 'string') return p.endsWith('@lid') ? p : null;
+        if (p?.lid) return p.lid;
+        return p?.id?.endsWith('@lid') ? p.id : null;
       };
 
       try {
-        // Usa o mesmo método que o endpoint /group/participants
-        const groupParticipants = await this.findParticipants({ groupJid: participantsUpdate.id });
-
-        // Validação para garantir que temos dados válidos
-        if (!groupParticipants?.participants || !Array.isArray(groupParticipants.participants)) {
-          throw new Error('Invalid participant data received from findParticipants');
-        }
-
-        // Filtra apenas os participantes que estão no evento
-        const resolvedParticipants = participantsUpdate.participants.map((participantId) => {
-          const participantData = groupParticipants.participants.find((p) => p.id === participantId);
-
-          let phoneNumber: string;
-          if (participantData?.phoneNumber) {
-            phoneNumber = participantData.phoneNumber;
-          } else {
-            phoneNumber = normalizePhoneNumber(participantId);
-          }
-
-          return {
-            jid: participantId,
-            phoneNumber,
-            name: participantData?.name,
-            imgUrl: participantData?.imgUrl,
-          };
+        // Usa o mesmo método que o endpoint /group/participants (já enriquece LID -> telefone).
+        // Quem acabou de sair não está mais na lista: para esses vale o phoneNumber do próprio evento
+        // ou a resolução do LID logo abaixo.
+        const groupParticipants = await this.findParticipants({ groupJid: participantsUpdate.id }).catch((error) => {
+          this.logger.warn(`findParticipants failed for ${participantsUpdate.id}: ${error?.message ?? error}`);
+          return { participants: [] as any[] };
         });
+        const members: any[] = Array.isArray(groupParticipants?.participants) ? groupParticipants.participants : [];
+
+        const resolvedParticipants = await Promise.all(
+          participantsList.map(async (participant) => {
+            const jid = participantJid(participant);
+            const lid = participantLid(participant);
+            const participantData = members.find((m) => m.id === jid || (lid && (m.id === lid || m.lid === lid)));
+
+            let phoneNumber = toE164(participantData?.phoneNumber) ?? participantPn(participant);
+            if (!phoneNumber && lid) {
+              try {
+                const pn = await this.client.signalRepository.lidMapping.getPNForLID(lid);
+                phoneNumber = toE164(typeof pn === 'string' ? pn : null);
+              } catch {
+                // No-op: LID not in mapping cache yet.
+              }
+            }
+
+            return {
+              jid,
+              phoneNumber: phoneNumber ?? normalizePhoneNumber(jid),
+              name: participantData?.name,
+              imgUrl: participantData?.imgUrl,
+            };
+          }),
+        );
 
         // Mantém formato original + adiciona dados resolvidos
         const enhancedParticipantsUpdate = {
           ...participantsUpdate,
-          participants: participantsUpdate.participants, // Mantém array original de strings
+          participants: participantsUpdate.participants, // Mantém o array original
           // Adiciona dados resolvidos em campo separado
           participantsData: resolvedParticipants,
         };
@@ -1845,7 +1869,7 @@ export class BaileysStartupService extends ChannelStartupService {
         this.sendDataWebhook(Events.GROUP_PARTICIPANTS_UPDATE, enhancedParticipantsUpdate);
       } catch (error) {
         this.logger.error(
-          `Failed to resolve participant data for GROUP_PARTICIPANTS_UPDATE webhook: ${error.message} | Group: ${participantsUpdate.id} | Participants: ${participantsUpdate.participants.length}`,
+          `Failed to resolve participant data for GROUP_PARTICIPANTS_UPDATE webhook: ${error.message} | Group: ${participantsUpdate.id} | Participants: ${participantsList.length}`,
         );
         // Fallback - envia sem conversão
         this.sendDataWebhook(Events.GROUP_PARTICIPANTS_UPDATE, participantsUpdate);
