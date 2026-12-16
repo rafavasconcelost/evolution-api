@@ -5,11 +5,24 @@ export class Quoted {
   message: proto.IMessage;
 }
 
+// Link preview built by the caller instead of fetched by Baileys (some sites refuse
+// Baileys' request, e.g. meli.la answers 403). Used by sendText only.
+export class LinkPreviewData {
+  // URL as it appears in the text (defaults to the first URL in the text)
+  url?: string;
+  title?: string;
+  description?: string;
+  // image for the preview: a public URL or base64 (with or without data: prefix)
+  thumbnailUrl?: string;
+  thumbnail?: string;
+}
+
 export class Options {
   delay?: number;
   presence?: WAPresence;
   quoted?: Quoted;
   linkPreview?: boolean;
+  linkPreviewData?: LinkPreviewData;
   encoding?: boolean;
   mentionsEveryOne?: boolean;
   mentioned?: string[];
@@ -48,6 +61,7 @@ export class Metadata {
 }
 
 export class SendTextDto extends Metadata {
+  linkPreviewData?: LinkPreviewData;
   text: string;
 }
 export class SendPresence extends Metadata {

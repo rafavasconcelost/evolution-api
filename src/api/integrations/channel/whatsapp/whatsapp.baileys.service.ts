@@ -36,6 +36,7 @@ import {
   Button,
   ContactMessage,
   KeyType,
+  LinkPreviewData,
   MediaMessage,
   Options,
   SendAudioDto,
@@ -131,6 +132,7 @@ import makeWASocket, {
   WAMessageKey,
   WAPresence,
   WASocket,
+  WAUrlInfo,
 } from 'baileys';
 import { Label } from 'baileys/lib/Types/Label';
 import { LabelAssociation } from 'baileys/lib/Types/LabelAssociation';
@@ -2371,6 +2373,41 @@ export class BaileysStartupService extends ChannelStartupService {
     );
   }
 
+  // Link preview given by the caller (sendText linkPreviewData): title, description and image are
+  // used as sent, without Baileys fetching the URL. The image goes as a high quality thumbnail, so
+  // WhatsApp shows the large preview card and tapping it opens the link.
+  private async buildLinkPreview(data: LinkPreviewData, text: string): Promise<WAUrlInfo | undefined> {
+    const matched = data.url && text.includes(data.url) ? data.url : text.match(/https?:\/\/[^\s]+/i)?.[0];
+    if (!matched) return undefined;
+
+    const info: WAUrlInfo = {
+      'canonical-url': data.url || matched,
+      'matched-text': matched,
+      title: data.title || '',
+      description: data.description || '',
+    };
+
+    let image: WAMediaUpload | undefined;
+    if (data.thumbnail) image = Buffer.from(data.thumbnail.replace(/^data:[^;]+;base64,/, ''), 'base64');
+    else if (data.thumbnailUrl) image = { url: data.thumbnailUrl };
+
+    if (image) {
+      try {
+        const { imageMessage } = await prepareWAMessageMedia({ image } as AnyMessageContent as any, {
+          upload: this.client.waUploadToServer,
+          mediaTypeOverride: 'thumbnail-link',
+          options: { headers: { 'User-Agent': 'WhatsApp/2.23.20.0 A' } } as any,
+        });
+        if (imageMessage?.jpegThumbnail) info.jpegThumbnail = Buffer.from(imageMessage.jpegThumbnail);
+        info.highQualityThumbnail = imageMessage || undefined;
+      } catch (error) {
+        this.logger.warn(`linkPreviewData: could not prepare the preview image: ${error?.message || error}`);
+      }
+    }
+
+    return info;
+  }
+
   private async sendMessageWithTyping<T = proto.IMessage>(
     number: string,
     message: T,
@@ -2423,7 +2460,11 @@ export class BaileysStartupService extends ChannelStartupService {
         }
       }
 
-      const linkPreview = options?.linkPreview != false ? undefined : false;
+      let linkPreview: WAUrlInfo | false | undefined = options?.linkPreview != false ? undefined : false;
+      const text = (message as any)?.conversation;
+      if (options?.linkPreviewData && linkPreview !== false && typeof text === 'string') {
+        linkPreview = (await this.buildLinkPreview(options.linkPreviewData, text)) ?? linkPreview;
+      }
 
       let quoted: WAMessage;
 
@@ -2742,6 +2783,7 @@ export class BaileysStartupService extends ChannelStartupService {
         presence: 'composing',
         quoted: data?.quoted,
         linkPreview: data?.linkPreview,
+        linkPreviewData: data?.linkPreviewData,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
       },
